@@ -109,7 +109,8 @@ test("data reload executes before slow metadata refresh completes", async () => 
     const reload = actions.onReloadData(tabId, undefined, undefined, undefined, undefined, 50, 0);
 
     await waitFor(() => !!executeBody, 5_000);
-    assert.equal(executeBody.clientSessionId, tabId);
+    // Table tabs on MySQL take turns on shared connections.
+    assert.equal(executeBody.clientSessionId, "table-data");
     assert.equal(executeBody.sql, "SELECT * FROM `users` LIMIT 51;");
     assert.equal(executeBody.maxRows, 51);
     assert.deepEqual(tab.result?.rows, [[1]]);

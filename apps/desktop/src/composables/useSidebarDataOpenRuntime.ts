@@ -8,8 +8,9 @@ import { useTunnelProfileStore } from "@/stores/tunnelProfileStore";
 import type { TreeNode } from "@/types/database";
 import { uuid } from "@/lib/common/utils";
 import { appendDebugLog, isDebugLoggingEnabled } from "@/lib/backend/debugLog";
+import { connectOptionsForTableRead, sharesTableDataSession, TABLE_DATA_SESSION } from "@/lib/database/tableDataSession";
 import { effectiveDatabaseTypeForConnection, connectionObjectTreeNodeSchema, connectionObjectTreeQuerySchema, connectionTableSqlSchema } from "@/lib/database/jdbcDialect";
-import { canPreviewOracleTable, createTablePreview, type TablePreviewMetadata, getCachedTableMetadata, loadTableMetadata, TABLE_METADATA_CACHE_TTL_MS, tableMetadataToDataTabMeta, type TableMetadataRequest } from "@/lib/metadata/tableMetadataCache";
+import { canPreviewMysqlTable, canPreviewOracleTable, createTablePreview, type TablePreviewMetadata, getCachedTableMetadata, loadTableMetadata, TABLE_METADATA_CACHE_TTL_MS, tableMetadataToDataTabMeta, type TableMetadataRequest } from "@/lib/metadata/tableMetadataCache";
 import { canApplyDataTabMetadata, dataTabMetadataNeedsRefresh, findExistingDataTabCandidate, isDataTabMetadataLifecycleStale, type DataTabOpenMode, type DataTabReuseMode } from "@/lib/sidebar/dataTabOpenPolicy";
 import type { SidebarDataOpenRequest } from "@/lib/sidebar/sidebarDataOpenCoordinator";
 import { hasTreeNodeDatabaseContext } from "@/lib/sidebar/treeNodeContext";
@@ -78,12 +79,15 @@ export function useSidebarDataOpenRuntime() {
     // the page fetch the user is waiting for. Start it in the background as soon
     // as the tab exists (and again once the connection is up) so it overlaps the
     // table-metadata load instead of the visible loading spinner.
+    // Native MySQL tabs take turns on shared connections instead. Then this
+    // checks the one that is free, or opens another when all are busy.
+    const sharesReadSession = sharesTableDataSession(config, node.catalog);
     const warmTabSessionPool = (targetTabId: string) => {
       if (!config) return;
       connectionStore.warmConnection(node.connectionId, {
         database: dataTabExecutionDatabase(config, node.database, node.catalog),
         catalog: node.catalog,
-        clientSessionId: targetTabId,
+        clientSessionId: sharesReadSession ? TABLE_DATA_SESSION : targetTabId,
       });
     };
     openDataLog("info", "start", {
@@ -382,14 +386,15 @@ export function useSidebarDataOpenRuntime() {
 
     try {
       openDataLog("info", "ensure-connected:start", { traceId, elapsed: elapsed() });
-      await connectionStore.ensureConnected(node.connectionId);
+      await connectionStore.ensureConnected(node.connectionId, ...connectOptionsForTableRead(config));
       if (!isActive()) {
         logPhase("superseded-after-ensure-connected", { tabId });
         return;
       }
       openDataLog("info", "ensure-connected:done", { traceId, elapsed: elapsed() });
       logPhase("ensure-connected", { tabId });
-      warmTabSessionPool(tabId);
+      // Connecting already got a shared connection ready.
+      if (!sharesReadSession) warmTabSessionPool(tabId);
       if (!config) throw new Error("Connection config not found");
 
       const limit = tableOpenPageLimit(settingsStore.editorSettings.tableOpenPageSize, dataTabTarget);
@@ -414,7 +419,7 @@ export function useSidebarDataOpenRuntime() {
       }
 
       const oracleDefaults = config?.db_type === "oracle" ? loadTableDataQueryDefaults(dataTabTarget) : undefined;
-      const mysqlPreview = config?.db_type === "mysql" && effectiveDbType === "mysql" && tableType === "TABLE" && !isMysqlHttpTunnel && defaultSortMode === "none";
+      const mysqlPreview = canPreviewMysqlTable(config, effectiveDbType, tableType, defaultSortMode) && !isMysqlHttpTunnel;
       const oraclePreview = canPreviewOracleTable(config, effectiveDbType, tableType, defaultSortMode, oracleDefaults?.whereInput, oracleDefaults?.orderBy);
       const preview = shouldRefreshTableMeta && (mysqlPreview || oraclePreview) ? createTablePreview(effectiveDbType, isActive) : undefined;
       const metadataRefresh = shouldRefreshTableMeta && !deferTableMetaRefresh && !isMysqlHttpTunnel ? refreshTableMetaInBackground(tabId, false, preview?.onColumnsReady) : undefined;

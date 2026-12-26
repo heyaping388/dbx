@@ -9,13 +9,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dbx_core::connection::AppState;
+use dbx_core::connection::{AppState, TABLE_COUNT_SESSION, TABLE_DATA_SESSION};
 use dbx_core::models::connection::DatabaseType;
-use dbx_core::query::{execute_multi_core_with_options_for_client_typed, QueryExecutionOptions};
+use dbx_core::query::{
+    execute_multi_core_with_options_for_client_typed, execute_sql_statement_with_options_typed, QueryExecutionOptions,
+};
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use mysql_common::proto::MySerialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 
 /// Longer than the pause after which an idle connection is probed again.
 const IDLE: Duration = Duration::from_millis(3_100);
@@ -233,9 +236,20 @@ async fn run_in(state: &AppState, database: &str, sql: &str, keep_transaction: b
         preserve_explicit_transaction: keep_transaction,
         ..Default::default()
     };
-    let results = execute_multi_core_with_options_for_client_typed(state, "conn", database, sql, None, None, options)
-        .await
-        .map_err(|error| error.to_string())?;
+    execute(state, database, sql, options, None).await
+}
+
+async fn execute(
+    state: &AppState,
+    database: &str,
+    sql: &str,
+    options: QueryExecutionOptions,
+    cancel_token: Option<CancellationToken>,
+) -> Result<(), String> {
+    let results =
+        execute_multi_core_with_options_for_client_typed(state, "conn", database, sql, None, cancel_token, options)
+            .await
+            .map_err(|error| error.to_string())?;
     match results.iter().find(|result| result.execution_error) {
         Some(failed) => Err(serde_json::to_string(&failed.result.rows).unwrap()),
         None => Ok(()),
@@ -459,6 +473,54 @@ async fn read_columns(state: &AppState) {
     dbx_core::schema::get_columns_core(state, "conn", "loans", "loans", "loan").await.unwrap();
 }
 
+/// A server with a table whose columns the client can read.
+async fn server_with_columns() -> (Server, AppState, tempfile::TempDir) {
+    let server = Server::start().await;
+    let columns = ["COLUMN_NAME", "DATA_TYPE", "COLUMN_TYPE", "IS_NULLABLE", "COLUMN_KEY"];
+    server.answer("information_schema.COLUMNS", &columns, &[&["id", "int", "int", "NO", "PRI"]]);
+    let (state, dir) = server.state(serde_json::json!({})).await;
+    state.get_or_create_pool("conn", None).await.unwrap();
+    server.take_commands();
+    (server, state, dir)
+}
+
+/// They are the first thing to load when a table opens, before its page.
+#[tokio::test]
+async fn the_columns_of_a_table_take_one_round_trip() {
+    let (server, state, _dir) = server_with_columns().await;
+    tokio::time::sleep(IDLE).await;
+    read_columns(&state).await;
+    let commands = server.take_commands();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+}
+
+#[tokio::test]
+async fn columns_are_read_again_when_their_connection_was_dead() {
+    async fn check(silently: bool) {
+        let (server, state, _dir) = server_with_columns().await;
+        read_columns(&state).await;
+        let statement = server.take_commands().remove(0).1;
+        tokio::time::sleep(IDLE).await;
+        if silently {
+            server.script.silent_up_to.store(1, Ordering::SeqCst);
+            *server.script.session_state.lock().unwrap() = Some(("Sleep", 60));
+        } else {
+            *server.script.drop_on.lock().unwrap() = Some(statement.clone());
+        }
+
+        let read = dbx_core::schema::get_columns_core(&state, "conn", "loans", "loans", "loan");
+        let columns = tokio::time::timeout(Duration::from_secs(10), read).await.expect("must not hang").unwrap();
+
+        assert_eq!(columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["id"]);
+        let commands = server.take_commands();
+        let reads: Vec<_> = commands.iter().filter(|(_, sql)| *sql == statement).map(|(id, _)| *id).collect();
+        assert_eq!(reads.len(), 2, "{commands:?}");
+        assert_eq!(reads[0], 1);
+        assert_ne!(reads[1], 1);
+    }
+    tokio::join!(check(false), check(true));
+}
+
 /// The app checks the connection before every request it makes for the sidebar.
 #[tokio::test]
 async fn browsing_steadily_never_waits_for_a_probe() {
@@ -605,4 +667,302 @@ async fn the_keepalive_replaces_a_silent_connection_in_the_background() {
 
     run(&state, "SELECT 3").await.unwrap();
     assert_eq!(server.take_commands(), [(2, "USE `loans`".to_string()), (2, "SELECT 3".to_string())]);
+}
+
+/// Reads a page of `sql` like a table tab does.
+async fn read_table(state: &AppState, database: &str, sql: &str) -> Result<(), String> {
+    execute(state, database, sql, table_options(), None).await
+}
+
+fn table_options() -> QueryExecutionOptions {
+    QueryExecutionOptions {
+        client_session_id: Some(TABLE_DATA_SESSION.into()),
+        max_result_bytes: Some(1024 * 1024),
+        ..Default::default()
+    }
+}
+
+async fn prepare_table(state: &AppState, database: &str) {
+    state.prewarm_connection_pool("conn", Some(database), None, Some(TABLE_DATA_SESSION)).await.unwrap();
+}
+
+fn connections(commands: &[(u32, String)]) -> Vec<u32> {
+    let mut connections: Vec<_> = commands.iter().map(|(connection, _)| *connection).collect();
+    connections.sort_unstable();
+    connections.dedup();
+    connections
+}
+
+fn connection_of(commands: &[(u32, String)], sql: &str) -> u32 {
+    let sent: Vec<_> = commands.iter().filter(|(_, command)| command == sql).collect();
+    assert_eq!(sent.len(), 1, "{sql}: {commands:?}");
+    sent[0].0
+}
+
+#[tokio::test]
+async fn tables_opened_one_after_another_share_a_connection() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    assert_eq!(connections(&server.take_commands()), [1]);
+
+    read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+    assert_eq!(server.take_commands(), [(1, "SELECT * FROM b".to_string())]);
+    tokio::time::sleep(IDLE).await;
+    read_table(&state, "loans", "SELECT COUNT(*) FROM b").await.unwrap();
+    assert_eq!(server.take_commands(), [(1, "SELECT COUNT(*) FROM b".to_string())]);
+
+    read_table(&state, "archive", "SELECT * FROM c").await.unwrap();
+    let commands = server.take_commands();
+    assert_eq!(connections(&commands), [1]);
+    assert_eq!(sent(&commands), ["USE `archive`", "SELECT * FROM c"]);
+}
+
+/// Counting a large table takes long. The next page must not wait for it.
+#[tokio::test]
+async fn a_background_count_leaves_a_connection_for_the_user() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    let count = |sql: &'static str| {
+        let options = QueryExecutionOptions { client_session_id: Some(TABLE_COUNT_SESSION.into()), ..table_options() };
+        let counted = execute_sql_statement_with_options_typed(&state, "conn", "loans", sql, None, None, options);
+        async move { counted.await.unwrap() }
+    };
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    *server.script.slow.lock().unwrap() = Some(("COUNT(*) FROM huge".into(), Duration::from_millis(800)));
+
+    let pages = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        read_table(&state, "loans", "SELECT * FROM a LIMIT 100, 100").await.unwrap();
+        read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+    };
+    tokio::join!(count("SELECT COUNT(*) FROM huge"), pages);
+    let commands = server.take_commands();
+    assert_eq!(connection_of(&commands, "SELECT COUNT(*) FROM huge"), 2, "{commands:?}");
+    assert_eq!(connection_of(&commands, "SELECT * FROM a LIMIT 100, 100"), 1, "{commands:?}");
+    assert_eq!(connection_of(&commands, "SELECT * FROM b"), 1, "{commands:?}");
+
+    // The next count finds the connection of the last one.
+    count("SELECT COUNT(*) FROM b").await;
+    assert_eq!(server.take_commands(), [(2, "SELECT COUNT(*) FROM b".to_string())]);
+    read_table(&state, "loans", "SELECT * FROM c").await.unwrap();
+    assert_eq!(connections(&server.take_commands()).len(), 1);
+}
+
+#[tokio::test]
+async fn tables_loading_at_once_do_not_wait_for_each_other() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    *server.script.slow.lock().unwrap() = Some(("FROM huge".into(), Duration::from_millis(1_500)));
+
+    let small = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started_at = std::time::Instant::now();
+        read_table(&state, "loans", "SELECT * FROM small").await.unwrap();
+        started_at.elapsed()
+    };
+    let (huge, small) = tokio::join!(read_table(&state, "loans", "SELECT * FROM huge"), small);
+    huge.unwrap();
+    assert!(small < Duration::from_millis(1_000), "{small:?}");
+    assert_eq!(connections(&server.take_commands()), [1, 2]);
+
+    // Both are free now, so nothing else has to be opened.
+    let again = [read_table(&state, "loans", "SELECT * FROM a"), read_table(&state, "loans", "SELECT * FROM b")];
+    futures::future::join_all(again).await.into_iter().for_each(|result| result.unwrap());
+    assert_eq!(connections(&server.take_commands()), [1, 2]);
+}
+
+/// The desktop app gets a connection ready when a table is clicked, and the
+/// statement follows as soon as the columns are known.
+#[tokio::test]
+async fn a_table_uses_the_connection_that_is_being_prepared() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    *server.script.latency.lock().unwrap() = Duration::from_millis(40);
+
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    };
+    tokio::join!(prepare_table(&state, "loans"), read);
+
+    let commands = server.take_commands();
+    assert_eq!(connections(&commands), [1], "{commands:?}");
+    assert_eq!(sent(&commands).last(), Some(&"SELECT * FROM a"));
+}
+
+#[tokio::test]
+async fn preparing_a_connection_leaves_only_the_statement_to_send() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    prepare_table(&state, "loans").await;
+    server.take_commands();
+
+    // Nothing to do while the next statement could go out right away.
+    prepare_table(&state, "loans").await;
+    assert_eq!(server.take_commands(), []);
+    prepare_table(&state, "archive").await;
+    assert_eq!(server.take_commands(), [(1, "USE `archive`".to_string())]);
+    read_table(&state, "archive", "SELECT * FROM a").await.unwrap();
+    assert_eq!(server.take_commands(), [(1, "SELECT * FROM a".to_string())]);
+}
+
+#[tokio::test]
+async fn another_connection_gets_ready_while_the_only_one_is_busy() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    *server.script.slow.lock().unwrap() = Some(("FROM huge".into(), Duration::from_millis(1_500)));
+
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        prepare_table(&state, "loans").await;
+        server.take_commands();
+        read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+        assert_eq!(server.take_commands(), [(2, "SELECT * FROM b".to_string())]);
+    };
+    tokio::join!(read_table(&state, "loans", "SELECT * FROM huge"), next).0.unwrap();
+}
+
+/// A dead connection is noticed while the columns are loading, not by the
+/// statement the user waits for.
+#[tokio::test]
+async fn preparing_replaces_a_connection_that_died() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    *server.script.drop_on.lock().unwrap() = Some("USE `archive`".into());
+    let lost = state.prewarm_connection_pool("conn", Some("archive"), None, Some(TABLE_DATA_SESSION)).await;
+    assert!(lost.is_err());
+    server.take_commands();
+
+    prepare_table(&state, "archive").await;
+    assert_eq!(connections(&server.take_commands()), [2]);
+    read_table(&state, "archive", "SELECT * FROM b").await.unwrap();
+    assert_eq!(server.take_commands(), [(2, "SELECT * FROM b".to_string())]);
+}
+
+/// `KILL QUERY` names a connection, not a statement, and arrives late because
+/// it needs a connection of its own.
+#[tokio::test]
+async fn cancelling_a_table_cannot_stop_the_next_one() {
+    // A row count is cancelled with a `KILL`, a page by closing its connection.
+    for (is_page, options) in
+        [(true, table_options()), (false, QueryExecutionOptions { max_result_bytes: None, ..table_options() })]
+    {
+        check_cancelled_table(is_page, options).await;
+    }
+}
+
+async fn check_cancelled_table(is_page: bool, options: QueryExecutionOptions) {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    *server.script.slow.lock().unwrap() = Some(("FROM huge".into(), Duration::from_millis(400)));
+    *server.script.latency.lock().unwrap() = Duration::from_millis(60);
+
+    let running = state.running_queries.register("load".into());
+    let options = QueryExecutionOptions { execution_id: Some("load".into()), ..options };
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(state.running_queries.cancel("load"));
+    };
+    let (result, ()) =
+        tokio::join!(execute(&state, "loans", "SELECT * FROM huge", options, Some(running.token())), cancel);
+    result.unwrap_err();
+    read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let commands = server.take_commands();
+    assert_eq!(connection_of(&commands, "SELECT * FROM huge"), 1);
+    assert_eq!(commands.iter().any(|(_, sql)| sql == "KILL QUERY 1"), !is_page, "{commands:?}");
+    assert_ne!(connection_of(&commands, "SELECT * FROM b"), 1, "{commands:?}");
+}
+
+#[tokio::test]
+async fn cancelling_after_the_rows_arrived_kills_nothing() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    let running = state.running_queries.register("load".into());
+    let options = QueryExecutionOptions { execution_id: Some("load".into()), ..table_options() };
+    execute(&state, "loans", "SELECT * FROM a", options, Some(running.token())).await.unwrap();
+
+    state.running_queries.cancel("load");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+
+    let commands = server.take_commands();
+    assert!(!commands.iter().any(|(_, sql)| sql.starts_with("KILL")), "{commands:?}");
+    assert_eq!(connections(&commands), [1]);
+}
+
+#[tokio::test]
+async fn an_abandoned_table_request_does_not_answer_the_next_one() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    *server.script.slow.lock().unwrap() = Some(("FROM huge".into(), Duration::from_millis(600)));
+    let abandoned = read_table(&state, "loans", "SELECT * FROM huge");
+    tokio::time::timeout(Duration::from_millis(100), abandoned).await.unwrap_err();
+
+    read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+
+    let commands = server.take_commands();
+    assert_ne!(connection_of(&commands, "SELECT * FROM b"), connection_of(&commands, "SELECT * FROM huge"));
+}
+
+#[tokio::test]
+async fn a_filter_the_server_rejects_costs_no_connection() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+    let sql = "SELECT * FROM a WHERE x";
+    server.script.rejections.lock().unwrap().push((sql.into(), 1054, "42S22", "Unknown column 'x'".into()));
+
+    let error = read_table(&state, "loans", sql).await.unwrap_err();
+    assert!(error.contains("Unknown column 'x'"), "{error}");
+    server.take_commands();
+    // Whatever went wrong, the next statement does not rely on the session.
+    read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+    assert_eq!(sent(&server.take_commands()), ["USE `loans`", "SELECT * FROM b"]);
+    read_table(&state, "loans", "SELECT * FROM c").await.unwrap();
+    assert_eq!(server.take_commands(), [(1, "SELECT * FROM c".to_string())]);
+}
+
+/// Transactions belong to the tab that opened them.
+#[tokio::test]
+async fn a_table_never_reads_from_a_transaction_another_one_left_open() {
+    let server = Server::start().await;
+    let (state, _dir) = server.state(serde_json::json!({})).await;
+    let options = QueryExecutionOptions { preserve_explicit_transaction: true, ..table_options() };
+    let results =
+        execute_multi_core_with_options_for_client_typed(&state, "conn", "loans", "BEGIN", None, None, options)
+            .await
+            .unwrap();
+    assert_eq!(results[0].auto_commit_open_transaction, None);
+    assert!(!results[0].auto_commit_explicit_transaction_rolled_back);
+    assert_eq!(results[0].mysql_source_session_token, None);
+    assert_eq!(sent(&server.take_commands()).last(), Some(&"ROLLBACK"));
+}
+
+/// With a connection limit all tabs already share one pool, and compatible
+/// engines with catalogs keep a session per database.
+#[tokio::test]
+async fn connections_that_cannot_share_sessions_still_read_tables() {
+    for overrides in
+        [serde_json::json!({ "mysql_connection_limit": 1 }), serde_json::json!({ "driver_profile": "starrocks" })]
+    {
+        let server = Server::start().await;
+        let (state, _dir) = server.state(overrides).await;
+        prepare_table(&state, "loans").await;
+        server.take_commands();
+        read_table(&state, "loans", "SELECT * FROM a").await.unwrap();
+        // The pool these tabs share resets a connection when it comes back.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        read_table(&state, "loans", "SELECT * FROM b").await.unwrap();
+        let commands = server.take_commands();
+        assert_eq!(connection_of(&commands, "SELECT * FROM a"), 1, "{commands:?}");
+        assert_eq!(connection_of(&commands, "SELECT * FROM b"), 1, "{commands:?}");
+        assert!(sent(&commands).contains(&"RESET"), "{commands:?}");
+    }
 }

@@ -90,6 +90,47 @@ describe("query execution ownership", () => {
     return { store, id, tab, result, pending, running };
   }
 
+  describe("a cancelled table page on a shared connection", () => {
+    async function loadPage() {
+      const { store } = setupSql();
+      useConnectionStore().connections[0]!.query_timeout_secs = 30;
+      const id = store.createTab("original", "db", "loan", "data");
+      store.setTableMeta(id, { tableName: "loan", tableType: "TABLE", columns: [], primaryKeys: [] });
+      const page = deferred<ReturnType<typeof emptyResult>[]>();
+      vi.mocked(api.executeMulti).mockReturnValueOnce(page.promise);
+      const running = store.executeTabSql(id, "SELECT * FROM loan LIMIT 2 OFFSET 0", { pagination: { limit: 2, offset: 0 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.executeMulti).toHaveBeenCalledOnce();
+      const tab = store.getExecutionTab(id)!;
+      const executionId = tab.executionId!;
+      expect(await store.cancelTabExecution(id)).toBe(true);
+      // The tab is free at once, whatever the connection is still doing.
+      expect(tab.isExecuting).toBe(false);
+      expect(tab.result?.execution_error).toBe(true);
+      return { tab, page, running, executionId };
+    }
+
+    it("arrives unseen instead of costing the connection", async () => {
+      const { tab, page, running } = await loadPage();
+      page.resolve([{ ...emptyResult(), columns: ["id"], rows: [[1]] } as never]);
+      await running;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(tab.result?.columns).toEqual(["Error"]);
+      expect(api.cancelQuery).not.toHaveBeenCalled();
+    });
+
+    it("is cancelled for real when it takes longer", async () => {
+      const { page, running, executionId } = await loadPage();
+      vi.mocked(api.cancelQuery).mockResolvedValue(true);
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(api.cancelQuery).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(vi.mocked(api.cancelQuery).mock.calls).toEqual([[executionId]]);
+      page.reject(new Error("Query canceled"));
+      await running;
+    });
+  });
+
   it.each([false, true])("opens the requested result tab before its rows arrive (auto-save %s)", async (autoSave) => {
     const { store, id, tab, result, pending, running } = await startNewResultTab(autoSave);
     const [previous, active] = resultRunItems(tab);

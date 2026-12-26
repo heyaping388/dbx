@@ -1,6 +1,7 @@
 import * as api from "@/lib/backend/api";
 import { connectionObjectTreeNodeSchema, effectiveDatabaseTypeForConnection, metadataSchemaForConnection } from "@/lib/database/jdbcDialect";
-import { canPreviewOracleTable, createTablePreview, invalidateTableMetadataCache, loadTableMetadata, type TablePreviewMetadata, type TableMetadataLoadResult } from "@/lib/metadata/tableMetadataCache";
+import { connectOptionsForTableRead, sharesTableDataSession, TABLE_DATA_SESSION, usesStatelessMysqlTransport } from "@/lib/database/tableDataSession";
+import { canPreviewMysqlTable, canPreviewOracleTable, createTablePreview, invalidateTableMetadataCache, loadTableMetadata, type TablePreviewMetadata, type TableMetadataLoadResult } from "@/lib/metadata/tableMetadataCache";
 import { canApplyDataTabMetadata, canReuseActiveMongoTab, type DataTabReuseMode } from "@/lib/sidebar/dataTabOpenPolicy";
 import { isNoSnapshotErrorResult, isQueryExecutionErrorResult } from "@/lib/query/queryResultError";
 import { buildTableSelectSql, requiresEagerTableMetadataForDataOpen } from "@/lib/table/tableSelectSql";
@@ -152,7 +153,8 @@ async function openTableTarget(target: NavigationTarget, options: NavigationOpen
   options.onOpened?.(tabId);
 
   try {
-    await connectionStore.ensureConnected(target.connectionId);
+    if (sharesTableDataSession(config, target.catalog)) connectionStore.warmConnection(target.connectionId, { database: target.database, clientSessionId: TABLE_DATA_SESSION });
+    await connectionStore.ensureConnected(target.connectionId, ...connectOptionsForTableRead(config));
     if (!isPreparationCurrent()) return;
     if (!config) throw new Error("Connection config not found");
     const metadataGenerationAtStart = connectionStore.metadataGenerationFor(target.connectionId, target.database);
@@ -248,7 +250,8 @@ async function openTableTarget(target: NavigationTarget, options: NavigationOpen
     const sortMode = settingsStore.editorSettings.tableOpenSortMode ?? "none";
     if (requiresEagerTableMetadataForDataOpen(effectiveDbType) || sortMode !== "none") {
       try {
-        const preview = canPreviewOracleTable(config, effectiveDbType, targetTableType, sortMode, whereInput, savedQuery?.orderBy) ? createTablePreview(effectiveDbType, () => isPreparationCurrent() && isCurrentGeneration()) : undefined;
+        const canPreview = canPreviewOracleTable(config, effectiveDbType, targetTableType, sortMode, whereInput, savedQuery?.orderBy) || (canPreviewMysqlTable(config, effectiveDbType, targetTableType, sortMode) && !usesStatelessMysqlTransport(config));
+        const preview = canPreview ? createTablePreview(effectiveDbType, () => isPreparationCurrent() && isCurrentGeneration()) : undefined;
         const loading = loadTableMetadata({ ...metadataRequest, onColumnsReady: preview?.onColumnsReady });
         const ready = preview ? await Promise.race([loading, preview.ready]) : await loading;
         if ("metadata" in ready) eagerMetadata = ready;

@@ -1,4 +1,5 @@
 import * as api from "@/lib/backend/api";
+import { TABLE_DATA_SESSION } from "@/lib/database/tableDataSession";
 
 const CONNECTION_PREWARM_TTL_MS = 30_000;
 interface Warmup {
@@ -24,6 +25,16 @@ export function createPoolWarmup(isConnected: (id: string) => boolean) {
 
   function warmConnection(connectionId: string, target: { database?: string; catalog?: string; clientSessionId?: string } = {}) {
     if (!connectionId || !isConnected(connectionId)) return;
+    if (target.clientSessionId === TABLE_DATA_SESSION) {
+      // Whether the next table needs another connection depends on which ones
+      // are in use right now. Only the backend knows, and it asks for nothing
+      // over the network while one is free. Connecting calls this too and must
+      // not fail because of it.
+      void Promise.resolve()
+        .then(() => api.prewarmConnection(connectionId, target.database, target.catalog, target.clientSessionId))
+        .catch(() => undefined);
+      return;
+    }
     const key = JSON.stringify([target.database ?? "", target.catalog ?? "", target.clientSessionId ?? ""]);
     const entries = byConnection.get(connectionId) ?? new Map<string, Warmup>();
     const current = entries.get(key);

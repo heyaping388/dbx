@@ -16,6 +16,7 @@ import { connectionNeedsPasswordPrompt, pluginConnectionNeedsPasswordPrompt } fr
 import { isSavedCredential } from "@/lib/security/passwordViewer";
 import { createFrontendPluginRegistry } from "@/lib/plugins/frontendPlugin";
 import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
+import { sharesTableDataSession, TABLE_DATA_SESSION } from "@/lib/database/tableDataSession";
 import { invalidateObjectDdlCache } from "@/lib/metadata/objectDdlCache";
 import { clearMetadataRuntimeCacheForConnection } from "@/lib/metadata/metadataRuntimeCache";
 import { invalidateObjectBrowserRowsCache } from "@/lib/table/objectBrowserRowsCache";
@@ -849,7 +850,12 @@ export function createConnectionLifecycle({
   function markConnectionConnected(connectionId: string, notifyOtherWindows = true): void {
     connectedIds.value.add(connectionId);
     connectionConnectedAtMs.set(connectionId, Date.now());
-    if (notifyOtherWindows) void notifyConnectionStateChanged({ connectionId });
+    if (!notifyOtherWindows) return;
+    void notifyConnectionStateChanged({ connectionId });
+    // Opening a connection takes about a dozen round trips. By the time the
+    // user picks the first table, the one it is read over is ready.
+    const config = getConfig(connectionId);
+    if (sharesTableDataSession(config)) warmConnection(connectionId, { database: config?.database || undefined, clientSessionId: TABLE_DATA_SESSION });
   }
 
   async function syncSharedConnectionState(connectionId: string, closedByUser = false): Promise<void> {

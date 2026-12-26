@@ -294,13 +294,7 @@ impl MySqlPool {
     /// How to look into a statement on `conn` that gets no reply, or `None`
     /// when the server answered on it moments ago.
     pub fn unproven_connection(&self, conn: &mysql_async::Conn) -> Option<UnprovenConnection> {
-        let is_proven =
-            self.checkout_verifications.is_recent(conn.id(), Instant::now(), MYSQL_CHECKOUT_VERIFY_INTERVAL);
-        (!is_proven).then(|| UnprovenConnection {
-            opts: conn.opts().clone(),
-            connection_id: conn.id(),
-            silence_limit: self.liveness_timeout(),
-        })
+        self.checkout_verifications.unproven_connection(conn)
     }
 
     /// How long a liveness probe on this pool may wait for its reply.
@@ -476,6 +470,15 @@ impl MySqlCheckoutVerifications {
         self.round_trip()
             .saturating_mul(MYSQL_LIVENESS_TIMEOUT_ROUND_TRIPS)
             .clamp(MYSQL_LIVENESS_MIN_TIMEOUT, MYSQL_PROBE_MAX_TIMEOUT)
+    }
+
+    fn unproven_connection(&self, conn: &mysql_async::Conn) -> Option<UnprovenConnection> {
+        let is_proven = self.is_recent(conn.id(), Instant::now(), MYSQL_CHECKOUT_VERIFY_INTERVAL);
+        (!is_proven).then(|| UnprovenConnection {
+            opts: conn.opts().clone(),
+            connection_id: conn.id(),
+            silence_limit: self.liveness_timeout(),
+        })
     }
 }
 
@@ -7229,10 +7232,13 @@ where
     P: MySqlPoolAccess + ?Sized,
 {
     let sql = columns_sql(database, table);
-    let mut conn = live_metadata_conn(pool).await?;
-    let rows = match conn.query_iter(&sql).await {
-        Ok(result) => Ok(result.collect_and_drop::<mysql_async::Row>().await.map_err(|e| e.to_string())?),
-        Err(error) => Err(error),
+    let (mut conn, rows) = match read_metadata_without_probe(pool, &sql).await? {
+        Some(read) => read,
+        None => {
+            let mut conn = live_metadata_conn(pool).await?;
+            let rows = read_metadata_rows(&mut conn, &sql).await?;
+            (conn, rows)
+        }
     };
     let rows = match rows {
         Ok(rows) => rows,
@@ -7802,6 +7808,53 @@ where
     P: MySqlPoolAccess + ?Sized,
 {
     get_conn_with_health_check(pool).await.map(|conn| MetadataConn::new(pool, conn))
+}
+
+/// Rows of a metadata statement, or the server's rejection of it.
+type MetadataRows = Result<Vec<mysql_async::Row>, mysql_async::Error>;
+
+async fn read_metadata_rows(conn: &mut mysql_async::Conn, sql: &str) -> Result<MetadataRows, String> {
+    Ok(match conn.query_iter(sql).await {
+        Ok(result) => Ok(result.collect_and_drop().await.map_err(|error| error.to_string())?),
+        Err(error) => Err(error),
+    })
+}
+
+/// Reads metadata without a `PING` in front while the server answered lately.
+///
+/// The columns are the first thing to load when the user opens a table, so the
+/// probe is part of what they wait for. `None` when there was no recent answer
+/// or the connection turned out to be dead. Then the statement has to run on a
+/// connection that was probed.
+async fn read_metadata_without_probe<'a, P>(
+    pool: &'a P,
+    sql: &str,
+) -> Result<Option<(MetadataConn<'a>, MetadataRows)>, String>
+where
+    P: MySqlPoolAccess + ?Sized,
+{
+    let Some(known) = pool.checkout_verifications() else { return Ok(None) };
+    if !known.any_recent(Instant::now(), MYSQL_REPLAYABLE_VERIFY_INTERVAL) {
+        return Ok(None);
+    }
+    let timeout = pool.checkout_timeout();
+    let mut conn = get_conn_for_replayable_statement(pool, timeout, timeout, None).await?;
+    let unproven = known.unproven_connection(&conn);
+    let read = read_metadata_rows(&mut conn, sql);
+    let rows = match &unproven {
+        Some(unproven) => unproven.watch(read).await,
+        None => read.await,
+    };
+    let is_alive = match &rows {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => !error.is_fatal(),
+        Err(_) => false,
+    };
+    if is_alive || unproven.is_none() {
+        return rows.map(|rows| Some((MetadataConn::new(pool, conn), rows)));
+    }
+    disconnect_conn_best_effort(conn).await;
+    Ok(None)
 }
 
 impl Deref for MetadataConn<'_> {

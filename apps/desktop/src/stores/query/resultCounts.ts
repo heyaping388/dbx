@@ -2,6 +2,7 @@ import * as api from "@/lib/backend/api";
 import { isQueryExecutionErrorResult, queryResultFailure } from "@/lib/query/queryResultError";
 import { uuid } from "@/lib/common/utils";
 import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
+import { sharesTableDataSession, TABLE_COUNT_SESSION } from "@/lib/database/tableDataSession";
 import { sqlServerCountUsesLocalTempTable } from "@/lib/query/queryResultCountSession";
 import { activeResultRunOwnsDisplayedResult } from "@/lib/query/results/resultRun";
 import { queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
@@ -115,19 +116,23 @@ export function createResultCounts({ findExecutionTab, targetEpoch, queryResultE
       const results = await api.executeInManualTransaction(txnSessionId, sql, database, schema, 1);
       result = results.find((item) => item.columns.length > 0) ?? results[results.length - 1];
     } else {
-      const dbType = effectiveDatabaseTypeForConnection(useConnectionStore().getConfig(connectionId));
+      const connection = useConnectionStore().getConfig(connectionId);
+      const dbType = effectiveDatabaseTypeForConnection(connection);
       const usesQuerySession = sqlServerCountUsesLocalTempTable(dbType, sql);
+      const sharesReadSession = tab.mode === "data" && sharesTableDataSession(connection, catalog);
       const base = tabClientSessionId(tab, "count");
       // Keep the tab prefix and :count suffix used by task tracking. A worker's
       // ordinary background sessions are torn down when its result is captured.
       const executionId = background ? background.executionId + ":count" : undefined;
       const needsIndependentSession = background?.worker || isolatedSessions.has(base);
-      const clientSessionId = usesQuerySession ? tabClientSessionId(tab) : needsIndependentSession ? tab.id + ":" + uuid() + ":count" : base;
-      if (!usesQuerySession) isolatedSessions.add(clientSessionId);
+      const ownSessionId = usesQuerySession ? tabClientSessionId(tab) : needsIndependentSession ? tab.id + ":" + uuid() + ":count" : base;
+      const clientSessionId = sharesReadSession ? TABLE_COUNT_SESSION : ownSessionId;
+      const closesSession = !usesQuerySession && !sharesReadSession;
+      if (closesSession) isolatedSessions.add(clientSessionId);
       try {
         result = await api.executeQuery(connectionId, database, sql, schema, executionId, { clientSessionId, catalog, timeoutSecs, ...(executionId ? {} : { maxRows: 1 }) });
       } finally {
-        if (!usesQuerySession) void closeClientSessionId(connectionId, database, clientSessionId, catalog, { tabId: tab.id }).finally(() => isolatedSessions.delete(clientSessionId));
+        if (closesSession) void closeClientSessionId(connectionId, database, clientSessionId, catalog, { tabId: tab.id }).finally(() => isolatedSessions.delete(clientSessionId));
       }
     }
     if (result && isQueryExecutionErrorResult(result)) throw queryResultFailure(result);

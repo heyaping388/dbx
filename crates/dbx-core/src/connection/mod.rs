@@ -4,8 +4,11 @@ pub mod jdbc;
 pub mod parameters;
 pub mod runtime_config;
 pub mod session_credentials;
+mod table_data_sessions;
 pub mod task_supervisor;
 mod zookeeper_transport;
+pub(crate) use table_data_sessions::{TableDataPurpose, TableDataSession};
+pub use table_data_sessions::{TABLE_COUNT_SESSION, TABLE_DATA_SESSION};
 pub use zookeeper_transport::ZooKeeperTransportCancellation;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -658,6 +661,8 @@ pub struct AppState {
     /// Survives automatic pool eviction so a replacement cannot silently run
     /// COMMIT or other SQL on behalf of a session whose state was lost.
     mysql_client_sessions: RwLock<HashMap<String, MysqlClientSession>>,
+    /// Which of the sessions that table tabs share are in use.
+    table_data_sessions: Arc<table_data_sessions::TableDataSessions>,
     pub transaction_sessions: Arc<RwLock<HashMap<String, TransactionSession>>>,
     pub sqlserver_transaction_ends: Arc<std::sync::Mutex<crate::query::sqlserver_manual_transaction::EndedSessions>>,
     /// `save_password=false` 连接本次运行期的临时密码（内存，进程退出即丢，
@@ -2488,6 +2493,7 @@ impl AppState {
             opengauss_pool_quotes: Arc::new(RwLock::new(HashMap::new())),
             mysql_preserved_transactions: Arc::new(RwLock::new(HashSet::new())),
             mysql_client_sessions: RwLock::new(HashMap::new()),
+            table_data_sessions: Default::default(),
             transaction_sessions: Arc::new(RwLock::new(HashMap::new())),
             sqlserver_transaction_ends: Arc::new(std::sync::Mutex::new(Default::default())),
             session_credentials: SessionCredentialStore::new(),
@@ -3777,6 +3783,31 @@ impl AppState {
         }
         self.touch_pool_activity(&pool_key).await;
         Some(pool_key)
+    }
+
+    /// Metadata pool for a read that checks its connection when it takes one.
+    ///
+    /// The generic lookup probes the pool first, which the user waits for when
+    /// they open a table. See [`Self::get_or_create_statement_pool`].
+    pub(crate) fn get_or_create_checked_metadata_pool<'a>(
+        &'a self,
+        connection_id: &'a str,
+        database: Option<&'a str>,
+        client_session_id: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            if client_session_id.is_none() {
+                let config = self.configs.read().await.get(connection_id).cloned();
+                let pool_database = metadata_pool_database(config.as_ref(), database, None);
+                if let Some(pool_key) = self.recently_used_mysql_pool(connection_id, pool_database, None).await {
+                    // The reads of the other modes rely on the probe.
+                    if matches!(self.pool_handle(&pool_key).await, Some(PoolKind::Mysql(_, MysqlMode::Normal))) {
+                        return Ok(pool_key);
+                    }
+                }
+            }
+            self.get_or_create_metadata_pool_for_session(connection_id, database, client_session_id).await
+        })
     }
 
     pub(crate) async fn get_or_create_metadata_pool_for_session(
@@ -8114,6 +8145,14 @@ impl AppState {
         catalog: Option<&str>,
         client_session_id: Option<&str>,
     ) -> Result<(), String> {
+        let client_session_id = if client_session_id == Some(TABLE_DATA_SESSION) {
+            if let Some(config) = self.table_data_config(connection_id).await {
+                return self.prewarm_table_data_session(&config, database.unwrap_or_default()).await;
+            }
+            None
+        } else {
+            client_session_id
+        };
         let pool_key = self
             .get_or_create_pool_for_session_with_catalog(connection_id, database, catalog, client_session_id)
             .await?;
@@ -8526,6 +8565,8 @@ impl AppState {
     /// 并发安全：方法可能被定时任务反复调用；各锁只做快照后立即释放，绝不在持有
     /// `connections`/`pool_activity` 写锁时 await I/O；被关掉的连接下一拍已不在注册表，天然幂等。
     pub async fn sweep_idle_connections(&self) -> Vec<String> {
+        self.close_surplus_table_data_sessions().await;
+
         // 1. 快照启用了空闲自动断开的连接（只取 id 与阈值），未启用的连接一律不处理。
         let candidates: Vec<(String, u64)> = self
             .configs

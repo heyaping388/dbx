@@ -14,6 +14,8 @@ import i18n from "@/i18n";
 
 const CANCEL_QUERY_TIMEOUT_SECS = 10;
 const CANCEL_ACK_SETTLE_TIMEOUT_MS = 2_000;
+/** How long a cancelled read may still take to give its shared connection back. */
+const SHARED_READ_GRACE_MS = 3_000;
 
 export async function withFrontendQueryTimeout<T>(promise: Promise<T>, timeoutSecs: number, message: string, onTimeout?: () => void): Promise<T> {
   const timeoutMs = frontendQueryTimeoutDelayMs(timeoutSecs);
@@ -147,7 +149,9 @@ export function createExecutionLifecycle({ findExecutionTab, targetEpoch, restor
       settleTimer = setTimeout(() => settle("acknowledged"), CANCEL_ACK_SETTLE_TIMEOUT_MS);
     }
 
-    const run = { executionId, current, cancelled, retire, finish, settle, acknowledge, onPageCancel };
+    // The request of a table page that runs on a connection other tabs use next.
+    const sharedRead = undefined as Promise<unknown> | undefined;
+    const run = { executionId, current, cancelled, retire, finish, settle, acknowledge, onPageCancel, sharedRead };
     active.set(tab, run);
     return run;
   }
@@ -208,6 +212,19 @@ export function createExecutionLifecycle({ findExecutionTab, targetEpoch, restor
     setExecuting(id, false);
   }
 
+  async function cancelUnlessFinishedSoon(request: Promise<unknown>, executionId: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finished = request.then(
+      () => true,
+      () => true,
+    );
+    const late = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), SHARED_READ_GRACE_MS);
+    });
+    if (await Promise.race([finished, late])) clearTimeout(timer);
+    else await api.cancelQuery(executionId).catch((error) => console.warn("[DBX][shared-read:cancel:error]", { executionId, error }));
+  }
+
   async function cancelTabExecution(id: string) {
     const tab = findExecutionTab(id);
     if (!tab || !canCancelQueryExecution(tab) || !tab.executionId) return false;
@@ -228,6 +245,14 @@ export function createExecutionLifecycle({ findExecutionTab, targetEpoch, restor
     }
     // A cancelled page keeps the displayed rows but cannot reuse its cursor.
     if (run.current()) run.onPageCancel?.();
+    if (run.sharedRead) {
+      // Cancelling closes the connection, and the next table waits for a new
+      // one. A page is small and usually on its way already, so let it arrive
+      // unseen and cancel only what takes longer.
+      void cancelUnlessFinishedSoon(run.sharedRead, executionId);
+      run.settle("acknowledged");
+      return true;
+    }
     const cancellationStartedAt = performance.now();
     try {
       const canceled = await withFrontendQueryTimeout(api.cancelQuery(executionId), CANCEL_QUERY_TIMEOUT_SECS, "Cancel request timed out after 10s.");

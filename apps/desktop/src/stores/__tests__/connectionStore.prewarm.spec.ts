@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { createPoolWarmup } from "../connection/poolWarmup";
 import { useConnectionStore } from "../connectionStore";
+import type { ConnectionConfig } from "@/types/database";
 
 const prewarmConnection = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/backend/api", async (load) => ({ ...(await load<typeof import("@/lib/backend/api")>()), prewarmConnection }));
@@ -83,6 +84,38 @@ describe("connection pool warm-up", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("asks the backend each time a table may need another connection", async () => {
+    const { warmConnection } = createPoolWarmup((id) => id !== "offline");
+    prewarmConnection.mockRejectedValueOnce(new Error("too many connections"));
+    const table = { database: "orders", clientSessionId: "table-data" };
+    warmConnection("offline", table);
+    warmConnection("c", table);
+    warmConnection("c", table);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    warmConnection("c", table);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(prewarmConnection.mock.calls).toEqual(Array(3).fill(["c", "orders", undefined, "table-data"]));
+  });
+
+  it("gets the connection for the first table ready once MySQL is connected", async () => {
+    const store = useConnectionStore();
+    const connection = { name: "c", host: "127.0.0.1", port: 3306, username: "root", password: "", save_password: true };
+    // Adding an ephemeral connection marks it as connected.
+    store.addEphemeralConnection({ ...connection, id: "pg", db_type: "postgres", database: "orders" } as ConnectionConfig);
+    store.addEphemeralConnection({ ...connection, id: "c", db_type: "mysql", database: "orders" } as ConnectionConfig);
+    // Learning that another window connected it opens nothing more.
+    store.markConnectionConnected("c", false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(prewarmConnection.mock.calls).toEqual([["c", "orders", undefined, "table-data"]]);
+    // Getting it ready is optional, connecting is not.
+    prewarmConnection.mockImplementation(() => {
+      throw new Error("not available");
+    });
+    store.markConnectionConnected("c");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.connectedIds.has("c")).toBe(true);
   });
 
   it("retries a failed warm-up and isolates Pinia instances", async () => {

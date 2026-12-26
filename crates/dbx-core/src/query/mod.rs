@@ -42,7 +42,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_recovery::{RecoveryDecision, RecoveryPolicy, RecoveryScope};
 use crate::backend_error::TransactionOutcome;
-use crate::connection::{AppState, PoolKind, TransactionSession, TxnConnection};
+use crate::connection::{
+    AppState, PoolKind, TableDataPurpose, TableDataSession, TransactionSession, TxnConnection, TABLE_COUNT_SESSION,
+    TABLE_DATA_SESSION,
+};
 use crate::database_capabilities;
 use crate::db;
 use crate::db::agent_driver::{AgentCallError, AgentErrorStage, AgentOperationOutcome};
@@ -2173,7 +2176,7 @@ async fn set_oceanbase_mysql_session_timeout(conn: &mut mysql_async::Conn, sql: 
 }
 
 // Keep do_execute_typed's future shallow, as with MySQL transaction settlement.
-fn apply_mysql_client_session_context<'a>(
+pub(crate) fn apply_mysql_client_session_context<'a>(
     state: &'a AppState,
     pool_key: &'a str,
     pool: &'a db::mysql::MySqlPool,
@@ -2203,6 +2206,68 @@ fn apply_mysql_client_session_context<'a>(
         }
         Ok(())
     })
+}
+
+/// A statement of a table tab, which runs on a session the tabs take turns on.
+struct TableDataStatement {
+    session: TableDataSession,
+    execution_id: Option<String>,
+    cancel_token: Option<CancellationToken>,
+}
+
+type TableDataStatementStart<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<TableDataStatement>, QueryExecutionError>> + Send + 'a>,
+>;
+
+impl TableDataStatement {
+    /// Borrows a session when `options` ask for [`TABLE_DATA_SESSION`] or
+    /// [`TABLE_COUNT_SESSION`], and makes the statement run on it. Type-erased
+    /// like the other steps in front of `do_execute_typed`.
+    fn start<'a>(
+        state: &'a AppState,
+        connection_id: &'a str,
+        database: &'a str,
+        options: &'a mut QueryExecutionOptions,
+        cancel_token: Option<&'a CancellationToken>,
+    ) -> TableDataStatementStart<'a> {
+        Box::pin(async move {
+            let purpose = match options.client_session_id.as_deref() {
+                Some(TABLE_DATA_SESSION) => TableDataPurpose::Statement,
+                Some(TABLE_COUNT_SESSION) => TableDataPurpose::BackgroundCount,
+                _ => return Ok(None),
+            };
+            // The next tab must not read from a transaction this one left open.
+            options.preserve_explicit_transaction = false;
+            let session = state
+                .borrow_table_data_session(connection_id, database, purpose, cancel_token)
+                .await
+                .map_err(|_| pre_dispatch_canceled_query_execution_error())?;
+            options.client_session_id = session.as_ref().map(|session| session.client_session_id().to_string());
+            Ok(session.map(|session| Self {
+                session,
+                execution_id: options.execution_id.clone(),
+                cancel_token: cancel_token.cloned(),
+            }))
+        })
+    }
+
+    /// Lets the next tab have the session, unless the statement was cancelled.
+    async fn finish(self, state: &AppState, succeeded: bool) {
+        if let Some(execution_id) = self.execution_id.as_deref() {
+            // The statement is over, so a cancel request that arrives from now
+            // on must not kill whatever runs on this connection next.
+            state.running_queries.register_interrupt(execution_id, || {});
+        }
+        if is_canceled(&self.cancel_token) {
+            // Its `KILL QUERY` needs a connection of its own first and can be
+            // seconds behind. Dropping the session closes the connection.
+            return;
+        }
+        if !succeeded {
+            state.forget_table_data_database(&self.session).await;
+        }
+        self.session.give_back();
+    }
 }
 
 struct MysqlStatementConnection {
@@ -3608,6 +3673,9 @@ async fn execute_sql_statement_with_options_typed_with_outcome(
     // reported with the duration of the whole request, including creating or
     // reconnecting the pool, so the summary matches the loading indicator.
     let request_start = std::time::Instant::now();
+    let mut options = options;
+    let table_data =
+        TableDataStatement::start(state, connection_id, database, &mut options, cancel_token.as_ref()).await?;
     // Observability tap. This is the single funnel for standalone statements,
     // every statement of the generic sequential batch loop, AI agent tools and
     // SQL-file imports, so it is also the only place that must publish query
@@ -3640,6 +3708,11 @@ async fn execute_sql_statement_with_options_typed_with_outcome(
         &mut transaction,
     )
     .await;
+    if let Some(table_data) = table_data {
+        // It would describe the session of a tab, which this one is not.
+        transaction = None;
+        table_data.finish(state, result.is_ok()).await;
+    }
     if observe {
         publish_query_finished(
             state,
@@ -4598,7 +4671,10 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
     // reconnection for a cold pool happens outside the statement dispatcher and
     // would otherwise be invisible while the loading indicator counts it.
     let request_start = std::time::Instant::now();
-    let result = execute_multi_core_with_options_for_client_and_progress_typed_inner(
+    let mut options = options;
+    let table_data =
+        TableDataStatement::start(state, connection_id, database, &mut options, cancel_token.as_ref()).await?;
+    let mut result = execute_multi_core_with_options_for_client_and_progress_typed_inner(
         state,
         connection_id,
         database,
@@ -4609,6 +4685,11 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
         progress,
     )
     .await;
+    if let Some(table_data) = table_data {
+        let succeeded = result.as_ref().is_ok_and(|results| results.iter().all(|item| !item.execution_error));
+        table_data.finish(state, succeeded).await;
+        result.iter_mut().flatten().for_each(ExecuteMultiResult::clear_tab_session_report);
+    }
     if invalidate {
         crate::object_cache::invalidate_connection_object_cache(&state.storage, connection_id).await;
     }
@@ -5695,6 +5776,17 @@ impl MysqlAutoCommitOutcome {
     fn mark(self, result: &mut ExecuteMultiResult) {
         self.transaction.mark(result);
         result.mysql_source_session_token = self.source_token;
+    }
+}
+
+impl ExecuteMultiResult {
+    /// Drops what [`MysqlAutoCommitOutcome::mark`] said about the session. A
+    /// tab must not take the state of a shared one for its own.
+    fn clear_tab_session_report(&mut self) {
+        self.auto_commit_open_transaction = None;
+        self.auto_commit_explicit_transaction_rolled_back = false;
+        self.auto_commit_session_autocommit_rolled_back = false;
+        self.mysql_source_session_token = None;
     }
 }
 

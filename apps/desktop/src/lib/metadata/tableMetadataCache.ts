@@ -33,6 +33,11 @@ export function canPreviewOracleTable(config: { db_type: string; driver_profile?
   return config?.db_type === "oracle" && effectiveType === "oracle" && (!config.driver_profile || config.driver_profile === "oracle") && tableType === "TABLE" && sortMode === "none" && !where && !orderBy;
 }
 
+/** MySQL reports ordinary tables as "BASE TABLE". */
+export function canPreviewMysqlTable(config: { db_type: string } | undefined, effectiveType: string | undefined, tableType: string, sortMode: string): boolean {
+  return config?.db_type === "mysql" && effectiveType === "mysql" && /^(?:BASE )?TABLE$/i.test(tableType) && sortMode === "none";
+}
+
 /** Only a physical key reported by the columns is sufficient to build the
  * first SELECT. Never publish this preview as the tab's editable metadata. */
 export function createTablePreview(databaseType: DatabaseType | undefined, isCurrent: () => boolean) {

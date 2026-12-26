@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dbx_core::connection::AppState;
+use dbx_core::connection::{AppState, TABLE_DATA_SESSION};
 use dbx_core::models::connection::{ConnectionConfig, DatabaseType};
 use dbx_core::query::{execute_multi_core_with_options_for_client_typed, QueryExecutionOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -191,6 +191,10 @@ async fn app_state(config: ConnectionConfig) -> (Arc<AppState>, tempfile::TempDi
 }
 
 async fn run(state: &AppState, sql: &str) -> Result<Vec<serde_json::Value>, String> {
+    run_in_session(state, TAB, sql).await
+}
+
+async fn run_in_session(state: &AppState, session: &str, sql: &str) -> Result<Vec<serde_json::Value>, String> {
     let results = execute_multi_core_with_options_for_client_typed(
         state,
         CONNECTION_ID,
@@ -198,7 +202,7 @@ async fn run(state: &AppState, sql: &str) -> Result<Vec<serde_json::Value>, Stri
         sql,
         None,
         None,
-        QueryExecutionOptions { client_session_id: Some(TAB.to_string()), ..Default::default() },
+        QueryExecutionOptions { client_session_id: Some(session.to_string()), ..Default::default() },
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -322,6 +326,53 @@ async fn live_mysql_browsing_reuses_its_connection() {
     let columns = get_columns_core(&state, CONNECTION_ID, "mysql", "mysql", "db");
     opened += measure(&link, "columns after a pause", async { columns.await.unwrap() }).await.2;
     assert_eq!(opened, 0);
+}
+
+async fn prepare_table_connection(state: &AppState) {
+    state.prewarm_connection_pool(CONNECTION_ID, Some("mysql"), None, Some(TABLE_DATA_SESSION)).await.unwrap();
+}
+
+/// Opens a table in the order of the desktop app: get a connection ready, read
+/// columns and indexes, and ask for the page as soon as the columns are known.
+async fn open_table(state: &Arc<AppState>, table: &str) {
+    let (background, name) = (state.clone(), table.to_string());
+    tokio::spawn(async move {
+        let indexes = dbx_core::schema::list_indexes_core(&background, CONNECTION_ID, "mysql", "mysql", &name);
+        let (indexes, ()) = tokio::join!(indexes, prepare_table_connection(&background));
+        indexes.unwrap();
+    });
+    dbx_core::schema::get_columns_core(state, CONNECTION_ID, "mysql", "mysql", table).await.unwrap();
+    run_in_session(state, TABLE_DATA_SESSION, &format!("SELECT * FROM `{table}` LIMIT 100")).await.unwrap();
+}
+
+/// Every table used to wait for a connection of its own. Set
+/// `DBX_LIVE_MYSQL_LATENCY_RTT_MS` to see the times for another link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a MySQL server (DBX_LIVE_MYSQL_LATENCY_*)"]
+async fn live_mysql_opening_tables_does_not_wait_for_a_connection() {
+    let rtt = std::env::var("DBX_LIVE_MYSQL_LATENCY_RTT_MS").ok().and_then(|rtt| rtt.parse().ok()).unwrap_or(100);
+    let (link, port) = start_link(upstream(), Duration::from_millis(rtt)).await;
+    let (state, _dir) = app_state(config(port)).await;
+    println!("\n--- opening tables, {rtt} ms RTT ---");
+    let connect = async { state.get_or_create_pool(CONNECTION_ID, None).await.unwrap() };
+    measure(&link, "connect", connect).await;
+    // The desktop app does this once it is connected.
+    measure(&link, "connection for the first table, in the background", prepare_table_connection(&state)).await;
+
+    // The first table also asks once whether the server is a MariaDB, and its
+    // indexes open the second metadata connection meanwhile.
+    tokio::time::sleep(PAUSE).await;
+    measure(&link, "open db, the first table", open_table(&state, "db")).await;
+    tokio::time::sleep(link.rtt * 12).await;
+
+    for table in ["help_topic", "time_zone", "help_category"] {
+        tokio::time::sleep(PAUSE).await;
+        let started = Instant::now();
+        let (_, _, connections) = measure(&link, &format!("open {table}"), open_table(&state, table)).await;
+        assert_eq!(connections, 0);
+        // Two round trips, for the columns and the page.
+        assert!(started.elapsed() < link.rtt * 3, "{:?}", started.elapsed());
+    }
 }
 
 /// Checking whether the server supports session resets replays the session

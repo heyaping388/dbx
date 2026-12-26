@@ -65,6 +65,23 @@ describe("row count ownership", () => {
     setActivePinia(undefined);
   });
 
+  it("reads and counts a MySQL table over connections that stay open for the next one", async () => {
+    const { store, count } = setup();
+    const id = store.createTab("c", "db", "loan", "data");
+    store.setTableMeta(id, { tableName: "loan", tableType: "TABLE", columns: [], primaryKeys: [] });
+    vi.mocked(api.buildDataGridCountSql).mockResolvedValue("SELECT COUNT(*) FROM loan");
+
+    await store.executeTabSql(id, "SELECT * FROM loan LIMIT 2 OFFSET 0", { pagination: { limit: 2, offset: 0 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(api.executeMulti).mock.calls.map((call) => call[5]?.clientSessionId)).toEqual(["table-data"]);
+    // The backend keeps another connection free while a background count runs.
+    expect(vi.mocked(api.executeQuery).mock.calls.map((call) => call[5]?.clientSessionId)).toEqual(["table-count"]);
+    count.resolve(rows(250));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.getExecutionTab(id)!.resultTotalRowCount).toBe(250);
+    expect(api.closeClientConnectionSession).not.toHaveBeenCalled();
+  });
+
   it("shares a returned count error without publishing zero and permits a fresh retry", async () => {
     const { store, id, tab, count } = setup();
     await store.executeTabSql(id, sql);

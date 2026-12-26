@@ -139,6 +139,7 @@ import {
   sqlServerQualifiesSqlWithTabSchema,
   isMaxComputeJdbcConnection,
 } from "@/lib/database/jdbcDialect";
+import { sharesTableDataSession, TABLE_DATA_SESSION, usesNativeMysqlDriver, usesStatelessMysqlTransport, warmDuringLongRead } from "@/lib/database/tableDataSession";
 import { frontendDeadlineForConnection, queryTimeoutSecsForConnection } from "@/lib/sql/queryTimeout";
 import { queryResultNameFromPreamble, queryResultSourceLabel, queryResultSourceNameParts } from "@/lib/sql/queryResultSource";
 import { createResultCounts } from "./query/resultCounts";
@@ -173,7 +174,6 @@ import { snapshotPluginWorkbenchContext } from "@/lib/plugins/pluginData";
 import { usePluginBottomDock } from "@/lib/plugins/pluginBottomDock";
 import { anySurfaceReferencesPluginConnection, pluginWorkbenchTitlesForConnection } from "@/lib/plugins/pluginConnectionSurfaces";
 import { useConnectionStore } from "@/stores/connectionStore";
-import { useTunnelProfileStore } from "@/stores/tunnelProfileStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { useSavedSqlStore } from "@/stores/savedSqlStore";
 import { useExportTracker } from "@/composables/useExportTracker";
@@ -433,21 +433,6 @@ function tabClientSessionId(tab: Pick<QueryTab, "id">, suffix?: (typeof BACKGROU
 // An open manual transaction is passed along for the backend to read through.
 function exportTxnSessionId(tab: Pick<QueryTab, "autoCommit" | "txnSessionId">): string | undefined {
   return tab.autoCommit === false ? tab.txnSessionId : undefined;
-}
-
-function usesNativeMysqlExportSource(config: ConnectionConfig | undefined, catalog?: string): config is ConnectionConfig {
-  return !catalog && config?.db_type === "mysql" && effectiveDatabaseTypeForConnection(config) === "mysql" && !usesAgentCursorForQuery(config.db_type, config.driver_profile);
-}
-
-function usesStatelessMysqlExportTransport(config: ConnectionConfig): boolean {
-  return (
-    config.transport_layers?.some((layer) => {
-      if (layer.type !== "http_tunnel") return false;
-      if (layer.protocol === "navicat_mysql" || layer.protocol === "sqlyog_mysql") return true;
-      const profile = useTunnelProfileStore().profileById(layer.profile_id);
-      return profile?.type === "http_tunnel" && (profile.protocol === "navicat_mysql" || profile.protocol === "sqlyog_mysql");
-    }) ?? false
-  );
 }
 
 function normalizeOptionalSchema(schema: string | null | undefined): string {
@@ -9079,7 +9064,8 @@ export const useQueryStore = defineStore("query", () => {
         useLargeValuePreview = !!meta && /^(?:BASE )?TABLE$/i.test(meta.tableType ?? "") && columnsAllowDeferredLobMarkers(meta.columns) && meta.columns.some((column) => /^(N?CLOB|BLOB)$/i.test(column.data_type.trim()));
       }
       const sourceLabelDatabase = targetDatabase || conn?.database;
-      const executionClientSessionId = options?.pagination?.clientSessionId ?? (tab.mode === "query" || tab.mode === "data" ? tabClientSessionId(tab) : undefined);
+      const sharesReadSession = tab.mode === "data" && sharesTableDataSession(conn, executionCatalog);
+      const executionClientSessionId = options?.pagination?.clientSessionId ?? (sharesReadSession ? TABLE_DATA_SESSION : tab.mode === "query" || tab.mode === "data" ? tabClientSessionId(tab) : undefined);
       const releaseDiscardedResponse = (results: QueryResult[]) => {
         void releaseResultLargeValues(...results);
         if (paginationResult) closeDiscardedCursors(results, previousPaginationCursor);
@@ -9168,6 +9154,7 @@ export const useQueryStore = defineStore("query", () => {
         queryExecutionLog("info", "execute-multi:start", { traceId, elapsed: elapsed() });
         // Query and data tabs use a tab-scoped pool so repeated executions keep
         // connection-local state and avoid MySQL pool resets on every refresh.
+        // Data tabs on native MySQL have no such state and take turns instead.
         const useJdbcDriverRowOffset = tab.mode === "data" && jdbcConnectionUsesDriverRowOffset(conn, effectiveDbType);
         const executionOptions = {
           ...(deferLobs ? { deferLobs: true } : {}),
@@ -9242,6 +9229,10 @@ export const useQueryStore = defineStore("query", () => {
                 { ...executionOptions, executionId },
               )
             : api.executeMulti(executionConnectionId, executionDatabase, sqlToExecute, executionSchema, executionId, executionOptions);
+        if (sharesReadSession) {
+          execution.sharedRead = request;
+          warmDuringLongRead(request, () => connStore.warmConnection(executionConnectionId, { database: executionDatabase, clientSessionId: TABLE_DATA_SESSION }));
+        }
         return request.then((results) => bindLargeValueContext(results));
       };
 
@@ -10752,7 +10743,7 @@ export const useQueryStore = defineStore("query", () => {
     const location = capture?.location ?? queryResultExecutionLocation(tab);
     const connStore = useConnectionStore();
     const sourceConfig = connStore.getConfig(location.connectionId);
-    const sourceRequiresSession = !!(sourceResult.manual_transaction_session_id || sourceResult.mysql_source_session_token) || (usesNativeMysqlExportSource(sourceConfig, location.catalog) && !usesStatelessMysqlExportTransport(sourceConfig));
+    const sourceRequiresSession = !!(sourceResult.manual_transaction_session_id || sourceResult.mysql_source_session_token) || (usesNativeMysqlDriver(sourceConfig, location.catalog) && !usesStatelessMysqlTransport(sourceConfig));
     if ((probeRowLimit || capture || sourceRequiresSession) && sourceSnapshotComplete) return resultForTransfer(sourceResult);
     // A separate execution cannot see this transaction's uncommitted values.
     // Keep its writes and cursor untouched; only a fully loaded snapshot is
@@ -10993,7 +10984,7 @@ export const useQueryStore = defineStore("query", () => {
     const sourceTotalRows = tab.resultTotalRowCount;
     const exportClientSessionPrefix = tabClientSessionId(tab, "export");
     const txnSessionId = sourceResult.manual_transaction_session_id;
-    const nativeMysqlSource = !txnSessionId && usesNativeMysqlExportSource(originalConfig, location.catalog);
+    const nativeMysqlSource = !txnSessionId && usesNativeMysqlDriver(originalConfig, location.catalog);
     const sourceClientSessionId = nativeMysqlSource ? (sourceResult.mysqlSourceClientSessionId ?? tab.resultClientSessionId ?? tabClientSessionId(tab)) : undefined;
     const transactionEpoch = manualTransactionTargetEpoch(tab);
     const hasUniqueInsertTarget = tab.tableMeta !== undefined && tab.queryAnalysis?.multiSource !== true && (tab.queryAnalysis?.sources?.length ?? 1) === 1 && (tab.queryWriteTargets?.length ?? 1) <= 1;

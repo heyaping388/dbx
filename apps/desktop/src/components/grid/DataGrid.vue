@@ -307,6 +307,7 @@ import {
   type DataGridInexactTotalRowCountMode,
 } from "@/lib/dataGrid/dataGridPagination";
 import { dataGridCountQueryOptions } from "@/lib/dataGrid/dataGridQueryOptions";
+import { tableDataSessionOption, warmDuringLongRead } from "@/lib/database/tableDataSession";
 import { tableDataLargeValuePreviewOptions } from "@/lib/dataGrid/dataGridLargeValues";
 import {
   dataGridBottomScrollTop,
@@ -5293,9 +5294,8 @@ async function lastPage() {
     try {
       if (generation !== manualTotalRowCountGeneration) return;
       const countTarget = await buildCurrentCountTarget();
-      const sql = countTarget?.sql;
-      if (!sql || generation !== manualTotalRowCountGeneration) return;
-      const result = await api.executeQuery(props.connectionId, props.executionDatabase ?? props.database ?? "", sql, countTarget.schema, undefined, dataGridCountQueryOptions(connectionStore.getConfig(props.connectionId), settingsStore.editorSettings.globalQueryTimeoutSecs));
+      if (!countTarget?.sql || generation !== manualTotalRowCountGeneration) return;
+      const result = await executeCount(props.connectionId, countTarget);
       if (generation !== manualTotalRowCountGeneration) return;
       if (isQueryExecutionErrorResult(result)) throw queryResultFailure(result);
       // InfluxQL aggregates return one count per field column with a leading time cell.
@@ -5355,6 +5355,16 @@ async function buildCurrentCountTarget(): Promise<{ sql: string; schema?: string
   return undefined;
 }
 
+/** Counts a table over the connections its pages are read on, which are already open. */
+function executeCount(connectionId: string, target: { sql: string; schema?: string }) {
+  const connection = connectionStore.getConfig(connectionId);
+  const database = props.executionDatabase ?? props.database ?? "";
+  const session = props.context === "table-data" ? tableDataSessionOption(connection, props.tableMeta?.catalog) : {};
+  const counting = api.executeQuery(connectionId, database, target.sql, target.schema, undefined, { ...dataGridCountQueryOptions(connection, settingsStore.editorSettings.globalQueryTimeoutSecs), ...session });
+  if (session.clientSessionId) warmDuringLongRead(counting, () => connectionStore.warmConnection(connectionId, { database, ...session }));
+  return counting;
+}
+
 async function calculateTotalRowCount() {
   const generation = await beginManualTotalRowCount();
   if (generation === undefined) return;
@@ -5371,7 +5381,7 @@ async function calculateTotalRowCount() {
     if (!props.connectionId) return;
     const countTarget = await buildCurrentCountTarget();
     if (!countTarget?.sql || generation !== manualTotalRowCountGeneration) return;
-    const result = await api.executeQuery(props.connectionId, props.executionDatabase ?? props.database ?? "", countTarget.sql, countTarget.schema, undefined, dataGridCountQueryOptions(connectionStore.getConfig(props.connectionId), settingsStore.editorSettings.globalQueryTimeoutSecs));
+    const result = await executeCount(props.connectionId, countTarget);
     if (generation !== manualTotalRowCountGeneration) return;
     if (isQueryExecutionErrorResult(result)) throw queryResultFailure(result);
     // InfluxQL returns zero rows when nothing matches instead of a count of 0.

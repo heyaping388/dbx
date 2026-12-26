@@ -10451,7 +10451,7 @@ async fn get_columns_core_for_session_inner_with_pool(
         let pool_key = if let Some(pool_key) = existing_pool_key.as_deref() {
             pool_key.to_string()
         } else {
-            state.get_or_create_metadata_pool_for_session(connection_id, Some(database), client_session_id).await?
+            state.get_or_create_checked_metadata_pool(connection_id, Some(database), client_session_id).await?
         };
         let db_config = connection_config(state, connection_id).await;
 
