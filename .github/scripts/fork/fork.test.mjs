@@ -33,6 +33,14 @@ test("fork release builds every platform of the original without its private cha
   }
 });
 
+test("long compilations never outlive the compiler cache server", () => {
+  for (const name of ["fork-release.yml", "fork-ci.yml"]) {
+    const jobs = workflow(name).split(/^(?= {2}[\w-]+:$)/m).filter((job) => job.includes("RUSTC_WRAPPER: sccache"));
+    assert.ok(jobs.length > 0, name);
+    for (const job of jobs) assert.match(job.split("\n    steps:\n")[0], /^ {6}SCCACHE_IDLE_TIMEOUT: "0"$/m, `${name}: ${job.split("\n")[0]}`);
+  }
+});
+
 test("versions follow the daily beta rules of the original", () => {
   const base = { source: "0.6.85", stables: ["v0.6.85"], tags: [], today: "20261226" };
   assert.equal(nextTag({ ...base, channel: "beta" }), "v0.6.86-beta.20261226.1");

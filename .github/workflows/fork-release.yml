@@ -1,5 +1,6 @@
 # 由 .github/scripts/fork/generate-workflows.mjs 根据 release.yml 生成，请勿手工修改。
 name: Fork Release
+run-name: Fork Release ${{ inputs.release_tag }}
 
 on:
   workflow_dispatch:
@@ -89,6 +90,7 @@ jobs:
       HAS_APPLE_NOTARIZATION: ${{ secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: sccache
+      SCCACHE_IDLE_TIMEOUT: "0"
       # The GTK plugin wrapper removes these after its own deployment pass,
       # while linuxdeploy must also exclude them from its later dependency pass.
       LINUXDEPLOY_EXCLUDED_LIBRARIES: "libwayland-*.so*;libxkbcommon.so*;libxcb-randr.so*;libxcb-render.so*;libxcb-shm.so*;libXau.so*;libXdmcp.so*"
@@ -312,6 +314,7 @@ jobs:
       # Environment flags override target rustflags; retain the 8 MiB stack.
       RUSTFLAGS: -C link-arg=/STACK:8388608
       RUSTC_WRAPPER: sccache
+      SCCACHE_IDLE_TIMEOUT: "0"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_S3_BUCKET == '' && 'true' || 'false' }}
       VSIGN_CERT_HASH: ${{ vars.VSIGN_CERT_HASH }}
       VSIGN_OPERATOR_SHA1: ${{ vars.VSIGN_OPERATOR_SHA1 }}
@@ -862,6 +865,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: sccache
+      SCCACHE_IDLE_TIMEOUT: "0"
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_S3_BUCKET == '' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7

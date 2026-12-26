@@ -109,6 +109,17 @@ class Workflow {
     }
   }
 
+  /**
+   * sccache 默认空闲 10 分钟就退出，而编译主程序这一步可能更久，期间没有新请求，构建会因此中断。
+   * 原项目只在使用自有 S3 缓存时关闭了这个限制，这里对所有使用 sccache 的作业关闭。
+   */
+  keepCompilerCacheAlive() {
+    const wrapper = "      RUSTC_WRAPPER: sccache\n";
+    for (const job of this.jobs.values()) {
+      if (job.head.includes(wrapper) && !job.head.includes("SCCACHE_IDLE_TIMEOUT")) job.editHead(wrapper, `${wrapper}      SCCACHE_IDLE_TIMEOUT: "0"\n`);
+    }
+  }
+
   render(header) {
     const banner = `# 由 .github/scripts/fork/generate-workflows.mjs 根据 ${this.source} 生成，请勿手工修改。\n`;
     const jobs = [...this.jobs.values()].map((job) => job.toString().replace(/\n+$/, "")).join("\n\n");
@@ -313,8 +324,10 @@ export function forkRelease() {
       'DBX_FNOS_VERSION="${DBX_FNOS_VERSION#v}" DBX_FNOS_IMAGE="${FORK_IMAGE}:${DBX_FNOS_VERSION#v}" ./deploy/fnos/build.sh',
     );
 
+  release.keepCompilerCacheAlive();
   return release.render(`
 name: Fork Release
+run-name: Fork Release \${{ inputs.release_tag }}
 
 on:
   workflow_dispatch:
@@ -372,6 +385,7 @@ export function forkCi() {
     job.head = job.head.replace(/^ {4}# .*CNB.*\n/m, "");
     job.editHead("if: ${{ false }}", `if: ${condition}`);
   }
+  ci.keepCompilerCacheAlive();
   const header = replaceOnce(ci.originalHeader, "name: CI\n", "name: Fork CI\n", "ci.yml 头部");
   return ci.render(replaceOnce(header, "    branches: [ main ]\n\nconcurrency:", "    branches: [ main ]\n  workflow_dispatch:\n\nconcurrency:", "ci.yml 触发条件"));
 }
