@@ -339,19 +339,21 @@ env:
 
 // 原项目在 7d78bffa1 把 Linux 检查迁到了自有的 CNB 平台，GitHub 上只保留 Windows 检查。
 // fork 用不了那套平台，这里恢复迁移前的条件；Windows 检查仍由上游的 CI 工作流执行。
+// 按改动范围选择的检查在手动运行时全部执行，便于同步上游后一次性确认。
+const changed = (area) => `needs.changes.outputs.${area} == 'true' || github.event_name == 'workflow_dispatch'`;
 const LINUX_CHECKS = {
-  "frontend-checks": "needs.changes.outputs.frontend == 'true'",
-  "frontend-typecheck": "needs.changes.outputs.frontend == 'true'",
-  "frontend-test": "needs.changes.outputs.frontend == 'true'",
+  "frontend-checks": changed("frontend"),
+  "frontend-typecheck": changed("frontend"),
+  "frontend-test": changed("frontend"),
   frontend: "always() && !cancelled()",
-  "github-scripts": "needs.changes.outputs.github_scripts == 'true'",
-  packages: "needs.changes.outputs.packages == 'true'",
+  "github-scripts": changed("github_scripts"),
+  packages: changed("packages"),
   "rust-fmt-clippy": "needs.changes.outputs.rust == 'true'",
   "rust-test": "needs.changes.outputs.rust == 'true'",
   rust: "always() && !cancelled()",
-  jdbc: "needs.changes.outputs.jdbc == 'true'",
-  "offline-jdbc-release": "needs.changes.outputs.offline_jdbc == 'true'",
-  "nix-packaging": "needs.changes.outputs.nix == 'true'",
+  jdbc: changed("jdbc"),
+  "offline-jdbc-release": changed("offline_jdbc"),
+  "nix-packaging": changed("nix"),
   agents: "always() && !cancelled()",
   "fast-checks": "needs.changes.outputs.fast == 'true'",
   "agent-checks": "needs.changes.outputs.agents == 'true'",

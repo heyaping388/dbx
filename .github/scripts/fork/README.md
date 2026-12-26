@@ -9,7 +9,7 @@
 | `fork-daily-release.yml` | 北京时间每天 02:15 检查，有新提交就建立草稿版本并触发构建 | Daily Beta Release |
 | `fork-release.yml` | 构建全部平台，全部成功后自动发布 | Release |
 | `fork-release-retry.yml` | 构建失败时自动重试一次 | Beta Retry Watchdog |
-| `fork-ci.yml` | 推送和 PR 的 Linux 检查 | 原项目在自有 CNB 平台上执行 |
+| `fork-ci.yml` | 推送和 PR 的 Linux 检查，手动运行时执行全部检查 | 原项目在自有 CNB 平台上执行 |
 
 Windows 检查仍由原项目的 `ci.yml` 执行。
 
