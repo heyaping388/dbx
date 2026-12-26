@@ -1,0 +1,107 @@
+# 对应原项目的 Daily Beta Release：每天检查一次，有新提交就建立草稿版本并触发多平台构建。
+# 说明见 .github/scripts/fork/README.md。
+name: Fork Daily Release
+
+on:
+  schedule:
+    # 北京时间每天 02:15，与原项目相同。
+    - cron: "15 18 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "beta 为测试版，stable 为正式版"
+        type: choice
+        options: [beta, stable]
+        default: beta
+      version:
+        description: "版本号 X.Y.Z，留空则自动递增"
+        required: false
+        type: string
+      force:
+        description: "没有新提交时也构建"
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: fork-daily-release
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: Create release and start builds
+    if: github.repository != 't8y2/dbx'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      APPLE_SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      WINDOWS_SIGNING: ${{ secrets.VSIGN_OPERATOR_PFX_B64 != '' && vars.VSIGN_CERT_HASH != '' }}
+      UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_BASE64 != '' }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Check generated workflows
+        run: |
+          node .github/scripts/fork/generate-workflows.mjs --check ||
+            echo "::warning::原项目调整了构建流程，请在本地运行 node .github/scripts/fork/generate-workflows.mjs 并提交。"
+
+      - name: Plan release
+        id: plan
+        env:
+          CHANNEL: ${{ inputs.channel || 'beta' }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          FORCE_BUILD: ${{ inputs.force }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: node .github/scripts/fork/plan-release.mjs
+
+      # 所有平台都从这次提交构建。它只存在于版本标签上，不进入 main。
+      - name: Create release commit
+        id: source
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_BASE64 }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # 版本号由各构建作业根据标签设置，这里不提前修改。
+          node .github/scripts/fork/prepare-source.mjs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --update
+          # 上游忽略了 .env.*，需要强制加入。
+          if [[ -f apps/desktop/.env.production ]]; then git add --force apps/desktop/.env.production; fi
+          git commit --quiet --message "chore(release): $TAG [skip ci]"
+          git show --stat --format="%h %s" HEAD
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Create draft release and start builds
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          TITLE: ${{ steps.plan.outputs.title }}
+          UPDATER_READY: ${{ steps.source.outputs.updater }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TITLE" --notes-file "$NOTES_FILE"
+          # 由 GITHUB_TOKEN 发起的 workflow_dispatch 可以触发新的运行，不需要额外令牌。
+          gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+            -f release_tag="$TAG" -f updater="$UPDATER_READY"
+          {
+            echo "已创建草稿版本 **$TAG** 并触发 Fork Release，全部平台构建成功后自动发布。"
+            echo
+            cat "$NOTES_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"

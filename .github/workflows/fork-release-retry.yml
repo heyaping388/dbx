@@ -1,0 +1,33 @@
+# 对应原项目的 Beta Retry Watchdog：偶发故障导致构建失败时，自动重试一次。
+name: Fork Release Retry
+
+on:
+  schedule:
+    - cron: "50 19,21,23 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: fork-release-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.repository != 't8y2/dbx'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Retry failed release builds
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 沿用原项目的重试规则，只把目标工作流换成 fork 版本。
+          script="$RUNNER_TEMP/retry.mjs"
+          sed 's/"release\.yml"/"fork-release.yml"/g' .github/scripts/beta-retry-watchdog.mjs > "$script"
+          grep -q '"fork-release.yml"' "$script"
+          node "$script"
