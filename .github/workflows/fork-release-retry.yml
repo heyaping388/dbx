@@ -1,13 +1,15 @@
-# 对应原项目的 Beta Retry Watchdog：偶发故障导致构建失败时，自动重试一次。
+# 对应原项目的 Beta Retry Watchdog：构建没有完成时自动补跑，规则见 .github/scripts/fork/retry-release.mjs。
 name: Fork Release Retry
 
 on:
   schedule:
+    # 与原项目相同：北京时间每天 03:50、05:50、07:50。
     - cron: "50 19,21,23 * * *"
   workflow_dispatch:
 
 permissions:
   actions: write
+  checks: read
   contents: write
 
 concurrency:
@@ -21,13 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Retry failed release builds
+      - name: Retry unfinished release builds
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # 沿用原项目的重试规则，只把目标工作流换成 fork 版本。
-          script="$RUNNER_TEMP/retry.mjs"
-          sed 's/"release\.yml"/"fork-release.yml"/g' .github/scripts/beta-retry-watchdog.mjs > "$script"
-          grep -q '"fork-release.yml"' "$script"
-          node "$script"
+        run: node .github/scripts/fork/retry-release.mjs

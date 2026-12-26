@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | `fork-daily-release.yml` | 北京时间每天 02:15 检查，有新提交就建立草稿版本并触发构建 | Daily Beta Release |
 | `fork-release.yml` | 构建全部平台，全部成功后自动发布 | Release |
-| `fork-release-retry.yml` | 构建失败时自动重试一次 | Beta Retry Watchdog |
-| `fork-ci.yml` | 推送和 PR 的 Linux 检查，手动运行时执行全部检查 | 原项目在自有 CNB 平台上执行 |
+| `fork-release-retry.yml` | 凌晨检查三次：构建失败时重试一次，GitHub 没有空闲机器时补跑缺少的作业 | Beta Retry Watchdog |
+| `fork-ci.yml` | 推送和 PR 的 Linux 检查以及本目录的测试，手动运行时执行全部检查 | 原项目在自有 CNB 平台上执行 |
 
 Windows 检查仍由原项目的 `ci.yml` 执行。
 
@@ -36,6 +36,7 @@ Windows 检查仍由原项目的 `ci.yml` 执行。
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 上面的私钥设置了密码时填写 |
 | `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY` | macOS 代码签名 |
 | `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID` | macOS 公证，需要先配置签名 |
+| `SCCACHE_S3_BUCKET`、`SCCACHE_S3_ENDPOINT`、`SCCACHE_S3_REGION`、`SCCACHE_S3_KEY_PREFIX`、`SCCACHE_S3_ACCESS_KEY_ID`、`SCCACHE_S3_SECRET_ACCESS_KEY` | 用自己的 S3 兼容存储保存编译缓存，加快构建。不配置时使用 GitHub 的免费缓存，上限 10 GB，装不下全部平台 |
 
 更新私钥用下面的命令生成，把私钥文件的全部内容填入 Secret，公钥会自动推导：
 

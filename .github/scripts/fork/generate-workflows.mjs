@@ -386,6 +386,24 @@ export function forkCi() {
     job.editHead("if: ${{ false }}", `if: ${condition}`);
   }
   ci.keepCompilerCacheAlive();
+  // 发布脚本会改写原项目源码中的特定位置，同步上游后在这里尽早发现不兼容。
+  // 工作流是否需要重新生成只由 Fork Daily Release 提醒，不在这里判为失败。
+  ci.jobs.set(
+    "fork-scripts",
+    `  fork-scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Fork release script tests
+        run: node --test --test-skip-pattern="match the generator" .github/scripts/fork/*.test.mjs
+`,
+  );
   const header = replaceOnce(ci.originalHeader, "name: CI\n", "name: Fork CI\n", "ci.yml 头部");
   return ci.render(replaceOnce(header, "    branches: [ main ]\n\nconcurrency:", "    branches: [ main ]\n  workflow_dispatch:\n\nconcurrency:", "ci.yml 触发条件"));
 }

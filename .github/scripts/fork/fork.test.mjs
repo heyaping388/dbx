@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { forkCi, forkRelease } from "./generate-workflows.mjs";
 import { compareTags, nextTag, renderNotes } from "./plan-release.mjs";
 import { derivePublicKey, prepareSource } from "./prepare-source.mjs";
+import { OPTIONAL_JOB, planRetry } from "./retry-release.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const workflow = (name) => readFileSync(join(root, ".github/workflows", name), "utf8").replace(/\r\n/g, "\n");
@@ -152,6 +153,45 @@ test("with a signing key every update endpoint points at the fork", () => {
     }
     assert.match(text("src-tauri/src/commands/update.rs"), /BETA_UPDATE_ENDPOINTS: \[&str; 1\] = \["https:\/\/github\.com\/someone\/dbx\/releases\/download\/beta-latest\/latest\.json"\]/);
   });
+});
+
+test("unfinished builds are retried unless a person has to look at them", () => {
+  const now = Date.parse("2026-12-27T00:00:00Z");
+  const plan = ({ run = {}, jobs = [], ...rest }) => {
+    const { draft } = { draft: true, ...rest };
+    const latest = { databaseId: 7, displayTitle: "Fork Release v0.6.86-beta.20261226.1", status: "completed", conclusion: "failure", attempt: 1, createdAt: "2026-12-26T18:15:00Z", ...run };
+    const gh = (...args) => {
+      const call = args.join(" ");
+      if (call.startsWith("run list")) return [latest];
+      if (call.startsWith("release view v0.6.86-beta.20261226.1 ") && draft !== undefined) return { isDraft: draft };
+      if (call.includes("/actions/runs/7/jobs")) return { jobs: jobs.map((job, id) => ({ id, name: `job-${id}`, ...job })) };
+      const id = /check-runs\/(\d+)\/annotations$/.exec(call)?.[1];
+      if (id) return [{ message: jobs[id].note }];
+      throw new Error(`unexpected call: ${call}`);
+    };
+    return planRetry(gh, "someone/dbx", now).run;
+  };
+  const failed = { conclusion: "failure" };
+  const noRunner = { conclusion: "cancelled", note: "The job was not acquired by Runner of type hosted even after multiple attempts" };
+  const byHand = { conclusion: "cancelled", note: "The run was canceled by @someone." };
+
+  const optional = { conclusion: "failure", name: `${OPTIONAL_JOB} (x86_64)` };
+
+  assert.equal(plan({ jobs: [failed] }), 7);
+  assert.equal(plan({ run: { attempt: 2 }, jobs: [failed] }), undefined, "a second failure needs a person");
+  assert.equal(plan({ run: { conclusion: "timed_out", attempt: 2 }, jobs: [] }), undefined);
+  // GitHub reports the job as cancelled but the whole run as failed.
+  assert.equal(plan({ jobs: [noRunner, optional] }), 7);
+  assert.equal(plan({ run: { attempt: 3 }, jobs: [noRunner, optional] }), 7, "missing runners never count as an attempt");
+  assert.equal(plan({ run: { attempt: 2 }, jobs: [noRunner, failed] }), undefined, "the other failure still needs a person");
+  assert.equal(plan({ run: { conclusion: "cancelled" }, jobs: [noRunner, byHand] }), undefined, "a person cancelled it");
+  assert.equal(plan({ run: { conclusion: "cancelled" }, jobs: [] }), undefined, "a person cancelled it before it started");
+  assert.match(workflow("fork-release.yml"), new RegExp(`^  ${OPTIONAL_JOB}:\\n(?: {4}.*\\n)*? {4}continue-on-error: true$`, "m"));
+  assert.equal(plan({ draft: false, jobs: [failed] }), undefined, "already published");
+  assert.equal(plan({ draft: undefined, jobs: [failed] }), undefined, "the draft was deleted");
+  assert.equal(plan({ run: { conclusion: "success" } }), undefined);
+  assert.equal(plan({ run: { status: "in_progress", conclusion: "" } }), undefined);
+  assert.equal(plan({ run: { createdAt: "2026-12-24T18:15:00Z" }, jobs: [failed] }), undefined, "too old");
 });
 
 test("documentation lists every fork workflow", () => {

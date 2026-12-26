@@ -98,7 +98,8 @@ jobs:
           set -euo pipefail
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TITLE" --notes-file "$NOTES_FILE"
           # 由 GITHUB_TOKEN 发起的 workflow_dispatch 可以触发新的运行，不需要额外令牌。
-          gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" \
+          # 从当前分支而不是标签触发：标签写入的编译缓存，其他版本读不到。源码仍取自标签。
+          gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
             -f release_tag="$TAG" -f updater="$UPDATER_READY"
           {
             echo "已创建草稿版本 **$TAG** 并触发 Fork Release，全部平台构建成功后自动发布。"
