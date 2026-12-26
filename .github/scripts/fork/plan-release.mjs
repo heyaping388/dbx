@@ -99,6 +99,12 @@ export function renderNotes({ repository, channel, sourceVersion, upstreamCommit
   return `${lines.join("\n")}\n`;
 }
 
+/** 去掉已被原项目采纳的改动：涉及的文件都与原项目相同，本仓库不再有差异。 */
+export function dropAdopted(commits, git) {
+  const differs = new Set(git("diff", "--name-only", "refs/remotes/upstream/main", "HEAD").split("\n"));
+  return commits.filter(({ sha }) => git("show", "--format=", "--name-only", sha).split("\n").some((file) => differs.has(file)));
+}
+
 const run = (command, args) => execFileSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
 const git = (...args) => run("git", args);
 
@@ -153,7 +159,7 @@ function main() {
     channel,
     sourceVersion: `v${sourceVersion}`,
     upstreamCommit: git("merge-base", "HEAD", "refs/remotes/upstream/main"),
-    forkCommits,
+    forkCommits: dropAdopted(forkCommits, git),
     upstreamCommits: (changes ?? []).filter(({ sha }) => !own.has(sha)),
     signing: { apple: process.env.APPLE_SIGNING === "true", windows: process.env.WINDOWS_SIGNING === "true", updater: process.env.UPDATER === "true" },
   });

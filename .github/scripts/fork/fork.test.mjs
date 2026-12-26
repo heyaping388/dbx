@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { forkCi, forkRelease } from "./generate-workflows.mjs";
-import { compareTags, nextTag, renderNotes } from "./plan-release.mjs";
+import { compareTags, dropAdopted, nextTag, renderNotes } from "./plan-release.mjs";
 import { derivePublicKey, prepareSource } from "./prepare-source.mjs";
 import { OPTIONAL_JOB, planRetry } from "./retry-release.mjs";
 
@@ -76,6 +76,12 @@ test("release notes separate fork changes from upstream updates", () => {
   assert.match(notes, /### 新功能\n\n- add a view \(\[#42\]\(https:\/\/github\.com\/t8y2\/dbx\/pull\/42\)\)/);
   assert.match(notes, /xattr -cr/);
   assert.doesNotMatch(notes, /build releases in the fork|bump versions|SmartScreen/);
+});
+
+test("changes the original adopted are no longer listed as the fork's own", () => {
+  const files = { adopted: "src/import.rs\ndocs/import.md", own: "src/import.rs\nsrc/network.rs" };
+  const git = (command, ...args) => (command === "diff" ? "src/network.rs\n.github/workflows/fork-ci.yml" : files[args.at(-1)]);
+  assert.deepEqual(dropAdopted([{ sha: "adopted" }, { sha: "own" }], git), [{ sha: "own" }]);
 });
 
 /** 按 tauri signer generate 的格式生成一对密钥。 */
